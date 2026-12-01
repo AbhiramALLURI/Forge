@@ -22,6 +22,13 @@ class StoredTask:
     lease_expires_at: float | None = None
     max_attempts: int = 3
     failure_reason: str | None = None
+    result: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    claim: StoredTask
+    payload: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -59,7 +66,8 @@ class SQLiteTaskStore:
                     attempt_id TEXT,
                     lease_expires_at REAL,
                     max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
-                    failure_reason TEXT
+                    failure_reason TEXT,
+                    result_json TEXT
                 )
                 """
             )
@@ -69,6 +77,7 @@ class SQLiteTaskStore:
                 "lease_expires_at": "REAL",
                 "max_attempts": "INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0)",
                 "failure_reason": "TEXT",
+                "result_json": "TEXT",
             }
             for name, definition in additions.items():
                 if name not in columns:
@@ -96,6 +105,14 @@ class SQLiteTaskStore:
                     request_hash TEXT NOT NULL,
                     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
                     PRIMARY KEY (tenant_id, idempotency_key)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_jobs (
+                    task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+                    payload_json TEXT NOT NULL
                 )
                 """
             )
@@ -169,6 +186,10 @@ class SQLiteTaskStore:
                 """,
                 (tenant_id, idempotency_key, request_hash, str(task.id)),
             )
+            connection.execute(
+                "INSERT INTO task_jobs (task_id, payload_json) VALUES (?, ?)",
+                (str(task.id), json.dumps(payload, sort_keys=True, allow_nan=False)),
+            )
             return task.id
 
     @staticmethod
@@ -192,14 +213,14 @@ class SQLiteTaskStore:
     def _read(self, connection: sqlite3.Connection, task_id: UUID) -> StoredTask | None:
         row = connection.execute(
             """
-            SELECT state, worker_id, attempt_id, lease_expires_at, max_attempts, failure_reason
+            SELECT state, worker_id, attempt_id, lease_expires_at, max_attempts, failure_reason, result_json
             FROM tasks WHERE id = ?
             """,
             (str(task_id),),
         ).fetchone()
         if row is None:
             return None
-        state, worker_id, attempt_id, expiry, max_attempts, failure_reason = row
+        state, worker_id, attempt_id, expiry, max_attempts, failure_reason, result_json = row
         return StoredTask(
             Task(id=task_id, state=TaskState(state)),
             worker_id,
@@ -207,6 +228,7 @@ class SQLiteTaskStore:
             expiry,
             max_attempts,
             failure_reason,
+            json.loads(result_json) if result_json is not None else None,
         )
 
     def list_attempts(self, task_id: UUID) -> list[TaskAttempt]:
@@ -225,33 +247,63 @@ class SQLiteTaskStore:
         if not worker_id.strip():
             raise ValueError("worker_id must not be blank")
 
+        with self._write() as connection:
+            return self._claim(connection, task_id, worker_id)
+
+    def claim_next(self, worker_id: str) -> ClaimedJob | None:
+        """Claim the oldest queued task that has a stored job payload."""
+        if not worker_id.strip():
+            raise ValueError("worker_id must not be blank")
+        with self._write() as connection:
+            row = connection.execute(
+                """
+                SELECT tasks.id, task_jobs.payload_json
+                FROM tasks JOIN task_jobs ON tasks.id = task_jobs.task_id
+                WHERE tasks.state = ?
+                  AND tasks.max_attempts > (
+                      SELECT COUNT(*) FROM task_attempts WHERE task_id = tasks.id
+                  )
+                ORDER BY tasks.rowid LIMIT 1
+                """,
+                (TaskState.QUEUED.value,),
+            ).fetchone()
+            if row is None:
+                return None
+            task_id, payload_json = row
+            claim = self._claim(connection, UUID(task_id), worker_id)
+            if claim is None:
+                return None
+            return ClaimedJob(claim, json.loads(payload_json))
+
+    def _claim(
+        self, connection: sqlite3.Connection, task_id: UUID, worker_id: str
+    ) -> StoredTask | None:
         queued = Task(id=task_id)
         claimed = queued.transition_to(TaskState.PROVISIONING)
         attempt_id = str(uuid4())
-        with self._write() as connection:
-            now = self._clock()
-            attempt_count = self._attempt_count(connection, str(task_id))
-            result = connection.execute(
-                """
-                UPDATE tasks
-                SET state = ?, worker_id = ?, attempt_id = ?, lease_expires_at = ?
-                WHERE id = ? AND state = ? AND max_attempts > ?
-                """,
-                (
-                    claimed.state.value, worker_id, attempt_id, now + self._lease_seconds,
-                    str(task_id), queued.state.value, attempt_count,
-                ),
-            )
-            if result.rowcount == 0:
-                return None
-            connection.execute(
-                """
-                INSERT INTO task_attempts (id, task_id, number, worker_id, started_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (attempt_id, str(task_id), attempt_count + 1, worker_id, now),
-            )
-            return self._read(connection, task_id)
+        now = self._clock()
+        attempt_count = self._attempt_count(connection, str(task_id))
+        result = connection.execute(
+            """
+            UPDATE tasks
+            SET state = ?, worker_id = ?, attempt_id = ?, lease_expires_at = ?
+            WHERE id = ? AND state = ? AND max_attempts > ?
+            """,
+            (
+                claimed.state.value, worker_id, attempt_id, now + self._lease_seconds,
+                str(task_id), queued.state.value, attempt_count,
+            ),
+        )
+        if result.rowcount == 0:
+            return None
+        connection.execute(
+            """
+            INSERT INTO task_attempts (id, task_id, number, worker_id, started_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (attempt_id, str(task_id), attempt_count + 1, worker_id, now),
+        )
+        return self._read(connection, task_id)
 
     def _attempt_count(self, connection: sqlite3.Connection, task_id: str) -> int:
         return connection.execute(
@@ -313,12 +365,16 @@ class SQLiteTaskStore:
         target: TaskState,
         *,
         attempt_id: UUID,
+        result: dict[str, object] | None = None,
     ) -> StoredTask | None:
         """Persist a valid transition for the current, unexpired attempt."""
         if not worker_id.strip():
             raise ValueError("worker_id must not be blank")
 
         next_task = Task(id=task_id, state=expected_state).transition_to(target)
+        if result is not None and target != TaskState.COMPLETED:
+            raise ValueError("only a completed task can store a result")
+        result_json = json.dumps(result, allow_nan=False) if result is not None else None
         terminal = next_task.state in (TaskState.COMPLETED, TaskState.FAILED)
         failure_reason = "worker_reported_failure" if target == TaskState.FAILED else None
         with self._write() as connection:
@@ -326,12 +382,13 @@ class SQLiteTaskStore:
             result = connection.execute(
                 """
                 UPDATE tasks
-                SET state = ?, failure_reason = ?, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
+                SET state = ?, failure_reason = ?, result_json = ?,
+                    lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
                 WHERE id = ? AND worker_id = ? AND state = ?
                     AND attempt_id = ? AND lease_expires_at > ?
                 """,
                 (
-                    next_task.state.value, failure_reason, terminal, str(task_id), worker_id,
+                    next_task.state.value, failure_reason, result_json, terminal, str(task_id), worker_id,
                     expected_state.value, str(attempt_id), now,
                 ),
             )

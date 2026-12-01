@@ -76,4 +76,14 @@ The older store kept only the latest attempt. The migration preserves that attem
 | 24 | Added the `submit()` operation and a unique tenant and key pair in SQLite. | Clients can retry a timed-out submission and get the original task ID. Different tenants can use the same key independently. |
 | 25 | Compared a fingerprint of the JSON payload and attempt limit in the same transaction that creates the task and key mapping. | Reusing a key with changed input raises a conflict. Concurrent matching submissions create only one task, and a failed write leaves neither row behind. |
 
-The next checkpoint is a worker loop for a simple job, including queued-task selection and lease renewal while the job runs.
+
+
+## Phase 2 · First local worker
+
+| Step | What we did | Why |
+| --- | --- | --- |
+| 26 | Persisted new job payloads with submission and added an atomic claim for the oldest queued job. | A worker can find work without being given a task ID. Replaying a submission still returns the original ID. |
+| 27 | Added a local worker that runs a bounded echo job and renews its lease in a heartbeat thread. | The first runnable path exercises leases independently of job duration. Unknown job types fail. |
+| 28 | Saved successful job results in the same transaction that finishes the attempt. | A result survives a restart and a worker that loses its claim cannot publish it. |
+
+Older submissions have only fingerprints. Submit a fresh demo job to use the worker.

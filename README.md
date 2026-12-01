@@ -64,7 +64,27 @@ task_id = store.submit("tenant-a", "request-1", {"job": "example"}, max_attempts
 assert store.submit("tenant-a", "request-1", {"job": "example"}) == task_id
 ```
 
-Use the same tenant, key, and request when retrying a submission. Reusing the key for a different payload or attempt limit raises `IdempotencyConflict`. The store saves a fingerprint of the request. Executable job definitions are a future milestone.
+Use the same tenant, key, and request when retrying a submission. Reusing the key for a different payload or attempt limit raises `IdempotencyConflict`. New submissions store both a request fingerprint and the job payload. Tasks created with `create()` and submissions made before payload storage remain available through the task store. The worker selects queued tasks with stored payloads.
+
+## Run a job through the local worker
+
+From the repository root, submit an echo job, run one worker iteration, and inspect the saved result:
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+from uuid import uuid4
+from forge.task_store import SQLiteTaskStore
+
+store = SQLiteTaskStore(Path("forge.sqlite3"))
+print(store.submit("demo", str(uuid4()), {
+    "job": "echo", "message": "hello Forge", "delay_seconds": 1,
+}))
+PY
+python3 -m forge.worker ./forge.sqlite3 worker-a --once
+```
+
+Open the store and call `store.get(task_id).result` using the printed UUID. The worker supports an echo job with an optional delay from zero to 60 seconds. Omit `--once` to keep polling. The default heartbeat interval is five seconds on a 30-second lease. Run the recovery process separately when testing worker loss.
 
 ## Run automatic recovery
 

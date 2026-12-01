@@ -80,3 +80,9 @@ A task row answers what is happening now. Attempt rows explain how it got there.
 The client picks the key and sends it again if the submission response is lost. SQLite scopes the key to a tenant. The store hashes the JSON payload with sorted keys and includes the attempt limit because it affects execution. A matching retry returns the original task ID regardless of its current state. Task creation and key registration commit together. The attempt ID still identifies each worker run, including runs started after lease recovery.
 
 The store accepts tenant identity from its caller. A future API will need to supply that identity from its authentication layer.
+
+### The first worker execution loop
+
+Submission saves the job payload with the task and key. The worker claims the oldest queued task with a stored job in one SQLite write transaction, then enters running. A heartbeat thread renews the lease while the echo job waits. If renewal fails, the worker stops the demo and recovery can requeue it when the lease expires. The terminal write checks the current attempt and live lease again, so a worker cannot publish a stale result.
+
+The worker supports a built-in echo handler and runs on the SQLite host. It provides an end-to-end example of execution, lease renewal, and result persistence before Forge adds sandbox provisioning or agent integrations.

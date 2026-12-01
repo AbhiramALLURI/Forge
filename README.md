@@ -55,6 +55,17 @@ with TemporaryDirectory() as directory:
     print(SQLiteTaskStore(path).get(task.id))
 ```
 
+## Submit a task with an idempotency key
+
+With a `SQLiteTaskStore` instance:
+
+```python
+task_id = store.submit("tenant-a", "request-1", {"job": "example"}, max_attempts=3)
+assert store.submit("tenant-a", "request-1", {"job": "example"}) == task_id
+```
+
+Use the same tenant, key, and request when retrying a submission. Reusing the key for a different payload or attempt limit raises `IdempotencyConflict`. The store saves a fingerprint of the request. Executable job definitions are a future milestone.
+
 ## Run automatic recovery
 
 Start the recovery process against the same local SQLite file your workers use:

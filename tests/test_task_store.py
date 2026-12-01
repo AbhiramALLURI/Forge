@@ -6,7 +6,7 @@ from threading import Barrier
 from unittest import TestCase
 from uuid import uuid4
 
-from forge.task_store import SQLiteTaskStore, StoredTask
+from forge.task_store import IdempotencyConflict, SQLiteTaskStore, StoredTask
 from forge.tasks import InvalidTaskTransition, Task, TaskState
 
 
@@ -276,3 +276,60 @@ class SQLiteTaskStoreTests(TestCase):
         attempts = SQLiteTaskStore(legacy_path).list_attempts(task_id)
         self.assertEqual([attempt.number for attempt in attempts], [1, 2])
         self.assertEqual([attempt.outcome for attempt in attempts], ["expired", None])
+
+    def test_submission_replays_across_reopen_without_resetting_state(self):
+        task_id = self.store.submit("tenant-a", "request-1", {"a": 1, "b": {"x": 2}}, max_attempts=2)
+        claim = self.store.claim(task_id, "worker-a")
+
+        reopened = SQLiteTaskStore(self.path)
+        replay_id = reopened.submit("tenant-a", "request-1", {"b": {"x": 2}, "a": 1}, max_attempts=2)
+        self.assertEqual(replay_id, task_id)
+        self.assertEqual(reopened.get(task_id), claim)
+        self.assertEqual(len(reopened.list_attempts(task_id)), 1)
+
+    def test_submission_key_is_scoped_to_tenant_and_detects_conflicts(self):
+        original = self.store.submit("tenant-a", "request-1", {"job": "first"})
+        other = self.store.submit("tenant-b", "request-1", {"job": "second"})
+        self.assertNotEqual(original, other)
+
+        with self.assertRaises(IdempotencyConflict):
+            self.store.submit("tenant-a", "request-1", {"job": "second"})
+        with self.assertRaises(IdempotencyConflict):
+            self.store.submit("tenant-a", "request-1", {"job": "first"}, max_attempts=2)
+        self.assertEqual(self.store.submit("tenant-a", "request-1", {"job": "first"}), original)
+
+    def test_concurrent_replays_store_only_one_task(self):
+        ready = Barrier(2)
+        stores = [self.store, SQLiteTaskStore(self.path)]
+
+        def submit(store):
+            ready.wait(timeout=5)
+            return store.submit("tenant-a", "request-1", {"job": "example"})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(submit, store) for store in stores]
+            first, second = [request.result() for request in requests]
+
+        self.assertEqual(first, second)
+        self.assertEqual(self.store.get(first).task.state, TaskState.QUEUED)
+        with sqlite3.connect(self.path) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM task_submissions").fetchone()[0], 1
+            )
+
+    def test_submission_rolls_back_if_key_cannot_be_saved(self):
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                """
+                CREATE TRIGGER reject_submission BEFORE INSERT ON task_submissions
+                BEGIN SELECT RAISE(ABORT, 'test insert failure'); END
+                """
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.submit("tenant-a", "request-1", {"job": "example"})
+        with sqlite3.connect(self.path) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+            connection.execute("DROP TRIGGER reject_submission")
+        task_id = self.store.submit("tenant-a", "request-1", {"job": "example"})
+        self.assertEqual(self.store.get(task_id).task.state, TaskState.QUEUED)

@@ -1,8 +1,10 @@
 """Persist Forge tasks and time-limited worker claims."""
 
+import json
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from time import time
@@ -30,6 +32,10 @@ class TaskAttempt:
     started_at: float | None
     finished_at: float | None
     outcome: str | None
+
+
+class IdempotencyConflict(ValueError):
+    """The tenant already used this key for a different submission."""
 
 
 class SQLiteTaskStore:
@@ -82,6 +88,17 @@ class SQLiteTaskStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_submissions (
+                    tenant_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+                    PRIMARY KEY (tenant_id, idempotency_key)
+                )
+                """
+            )
             if "max_attempts" not in columns and "attempt_id" in columns:
                 connection.execute(
                     """
@@ -105,14 +122,67 @@ class SQLiteTaskStore:
             yield connection
 
     def create(self, *, max_attempts: int = 3) -> Task:
+        self._validate_max_attempts(max_attempts)
+        with self._write() as connection:
+            return self._insert_task(connection, max_attempts)
+
+    def submit(
+        self,
+        tenant_id: str,
+        idempotency_key: str,
+        payload: dict[str, object],
+        *,
+        max_attempts: int = 3,
+    ) -> UUID:
+        """Return the task ID for a new submission or an identical replay."""
+        if not tenant_id.strip() or not idempotency_key.strip():
+            raise ValueError("tenant_id and idempotency_key must not be blank")
+        self._validate_max_attempts(max_attempts)
+        if not isinstance(payload, dict):
+            raise TypeError("payload must be a JSON object")
+        request = json.dumps(
+            {"payload": payload, "max_attempts": max_attempts},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        request_hash = sha256(request.encode("utf-8")).hexdigest()
+        with self._write() as connection:
+            existing = connection.execute(
+                """
+                SELECT request_hash, task_id FROM task_submissions
+                WHERE tenant_id = ? AND idempotency_key = ?
+                """,
+                (tenant_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                previous_hash, task_id = existing
+                if previous_hash != request_hash:
+                    raise IdempotencyConflict("idempotency key already used for a different request")
+                return UUID(task_id)
+
+            task = self._insert_task(connection, max_attempts)
+            connection.execute(
+                """
+                INSERT INTO task_submissions (tenant_id, idempotency_key, request_hash, task_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (tenant_id, idempotency_key, request_hash, str(task.id)),
+            )
+            return task.id
+
+    @staticmethod
+    def _validate_max_attempts(max_attempts: int) -> None:
         if type(max_attempts) is not int or max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer")
+
+    @staticmethod
+    def _insert_task(connection: sqlite3.Connection, max_attempts: int) -> Task:
         task = Task()
-        with self._write() as connection:
-            connection.execute(
-                "INSERT INTO tasks (id, state, max_attempts) VALUES (?, ?, ?)",
-                (str(task.id), task.state.value, max_attempts),
-            )
+        connection.execute(
+            "INSERT INTO tasks (id, state, max_attempts) VALUES (?, ?, ?)",
+            (str(task.id), task.state.value, max_attempts),
+        )
         return task
 
     def get(self, task_id: UUID) -> StoredTask | None:

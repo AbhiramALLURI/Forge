@@ -68,3 +68,12 @@ Recovery currently happens when a caller tries to claim an expired task. The sto
 | 23 | Added a periodic recovery process. Claims now start only from queued. | The recovery transaction makes the retry decision even when no worker asks for the expired task. |
 
 The older store kept only the latest attempt. The migration preserves that attempt when its ID is available and leaves unknown timestamps empty. Attempt numbers start with the history we can recover. The recovery process must be running against the workers' SQLite file for automatic sweeps.
+
+## Phase 1 · Idempotent submission
+
+| Step | What we did | Why |
+| --- | --- | --- |
+| 24 | Added the `submit()` operation and a unique tenant and key pair in SQLite. | Clients can retry a timed-out submission and get the original task ID. Different tenants can use the same key independently. |
+| 25 | Compared a fingerprint of the JSON payload and attempt limit in the same transaction that creates the task and key mapping. | Reusing a key with changed input raises a conflict. Concurrent matching submissions create only one task, and a failed write leaves neither row behind. |
+
+The next checkpoint is a worker loop for a simple job, including queued-task selection and lease renewal while the job runs.

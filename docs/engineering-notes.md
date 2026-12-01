@@ -35,7 +35,7 @@ Use a durable database as the authoritative state store. An in-memory worker los
 
 The Python state machine computes a valid queued-to-provisioning transition. SQLite commits that state and the worker ID together only if the persisted row is still queued. Two workers may both compute valid transitions, but the second write sees a row that no longer matches the condition. The caller gets the claim only after the transaction commits.
 
-An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. The store supports time-limited claims and periodic recovery. Multi-host coordination and submission idempotency are future work.
+An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. The store supports time-limited claims and periodic recovery. Multi-host coordination is future work.
 
 ## Scheduling and execution boundaries
 
@@ -74,3 +74,9 @@ A lease controls whose writes the store accepts. An expired worker process can s
 ### Why attempt history and recovery share a transaction
 
 A task row answers what is happening now. Attempt rows explain how it got there. The sweep checks deadlines under SQLite's write lock, closes the expired attempt, and changes the task state in the same transaction. Two sweeps cannot both close the same attempt. A heartbeat that renewed the lease before the sweep acquired the lock keeps the task active. A worker-reported failure closes the task immediately. Only lease expiry uses the automatic retry budget.
+
+### Idempotency covers submission retries
+
+The client picks the key and sends it again if the submission response is lost. SQLite scopes the key to a tenant. The store hashes the JSON payload with sorted keys and includes the attempt limit because it affects execution. A matching retry returns the original task ID regardless of its current state. Task creation and key registration commit together. The attempt ID still identifies each worker run, including runs started after lease recovery.
+
+The store accepts tenant identity from its caller. A future API will need to supply that identity from its authentication layer.

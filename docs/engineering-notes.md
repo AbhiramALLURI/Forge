@@ -1,6 +1,6 @@
 # Forge engineering notes
 
-Start with the [build log](build-log.md) to see which pieces are implemented. The current code defines the lifecycle and implements durable task creation, lookup, and atomic claims in SQLite. The runtime flow below captures the design direction.
+Start with the [build log](build-log.md) to see which pieces are implemented. The current code defines the lifecycle and implements durable task creation, lookup, atomic claims, and worker-owned transitions in SQLite. The runtime flow below captures the design direction.
 
 ## From agent intent to task result
 
@@ -35,7 +35,7 @@ Use a durable database as the authoritative state store. An in-memory worker los
 
 The Python state machine computes a valid queued-to-provisioning transition. SQLite commits that state and the worker ID together only if the persisted row is still queued. Two workers may both compute valid transitions, but the second write sees a row that no longer matches the condition. The caller gets the claim only after the transaction commits.
 
-An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. Distributed ownership, attempt IDs, leases, and duplicate submissions are future work. If the worker disappears after the claim commits, the task stays in provisioning in this increment.
+An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. Distributed ownership, attempt IDs, leases, and duplicate submissions are future work. If the worker disappears after the claim commits, the task stays in its last persisted state in this increment.
 
 ## Scheduling and execution boundaries
 
@@ -60,3 +60,7 @@ Two workers both load the same queued task. Where should Forge enforce ownership
 A client times out and submits the same request again. Which identifier prevents a duplicate task? The submission idempotency key. The attempt ID identifies a run after the task exists.
 
 A worker has enough CPU and RAM but no remaining session slots. Can it accept the task? It must wait for capacity or let another eligible worker take it.
+
+### Recording progress after a claim
+
+The worker supplies the state it observed and the state it wants to record. The state machine rejects illegal moves. For a legal move, SQLite updates the row only if the task ID, worker ID, and expected state still match. A legal move that loses this check returns `None`. For example, a delayed provisioning failure cannot change a task that has already entered running. The worker ID identifies the assignment inside this local store. When Forge adds reassignment, an attempt ID will let it distinguish two executions even if the same worker runs both.

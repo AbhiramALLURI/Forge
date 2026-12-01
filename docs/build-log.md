@@ -41,6 +41,14 @@ Trace `Task().transition_to(TaskState.PROVISIONING)` in the code. The returned s
 | 13 | Made a single conditional UPDATE move a queued task to provisioning and record the worker. | The database checks the current state at the moment of the write. The row count tells the caller whether it acquired the task. |
 | 14 | Added [storage tests](../tests/test_task_store.py) for reopening the database, competing workers, missing tasks, and blank worker IDs. | The concurrent test starts two workers with separate connections and verifies one winner and durable ownership. All nine tests passed locally. |
 
-## Next checkpoint · Worker-owned transitions
+## Phase 1 · Worker-owned transitions
 
-Persist the remaining lifecycle transitions so the worker that holds a claim can record progress and completion. Attempt IDs and leases will let Forge recover abandoned work and reject updates from a stale attempt.
+| Step | What we did | Why |
+| --- | --- | --- |
+| 15 | Added a store operation for an assigned worker to record `running`, `completed`, or `failed`. | Progress and outcomes survive a restart. The existing state machine still defines which moves are legal. |
+| 16 | Matched the task ID, worker ID, and expected state in the UPDATE. | A different worker or a delayed report from an earlier state cannot overwrite current progress. |
+| 17 | Tested successful execution, failure from both active states, invalid jumps, wrong workers, and stale reports. | The tests verify both the state-machine rules and the persisted write conditions. |
+
+## Next checkpoint · Attempts and leases
+
+Give each claim an attempt identity and a renewable lease. Use those to recover work when a worker disappears and to reject delayed writes after ownership changes.

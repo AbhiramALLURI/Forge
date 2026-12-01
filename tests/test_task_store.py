@@ -6,7 +6,7 @@ from unittest import TestCase
 from uuid import uuid4
 
 from forge.task_store import SQLiteTaskStore, StoredTask
-from forge.tasks import TaskState
+from forge.tasks import InvalidTaskTransition, Task, TaskState
 
 
 class SQLiteTaskStoreTests(TestCase):
@@ -61,3 +61,47 @@ class SQLiteTaskStoreTests(TestCase):
         self.assertEqual(winner.task.state, TaskState.PROVISIONING)
         self.assertIn(winner.worker_id, {"worker-a", "worker-b"})
         self.assertEqual(self.store.get(task.id), winner)
+
+    def test_owner_can_persist_valid_transitions_after_reopening(self):
+        cases = [
+            (TaskState.RUNNING, TaskState.COMPLETED),
+            (TaskState.RUNNING, TaskState.FAILED),
+            (TaskState.FAILED,),
+        ]
+        for targets in cases:
+            with self.subTest(targets=targets):
+                task = self.store.create()
+                self.store.claim(task.id, "worker-a")
+                current = TaskState.PROVISIONING
+
+                for target in targets:
+                    reopened = SQLiteTaskStore(self.path)
+                    result = reopened.transition(task.id, "worker-a", current, target)
+                    expected = StoredTask(Task(id=task.id, state=target), "worker-a")
+                    self.assertEqual(result, expected)
+                    self.assertEqual(self.store.get(task.id), expected)
+                    current = target
+
+    def test_transition_rejects_wrong_owner_and_stale_state(self):
+        task = self.store.create()
+        self.assertIsNone(
+            self.store.transition(task.id, "worker-a", TaskState.QUEUED, TaskState.PROVISIONING)
+        )
+        claim = self.store.claim(task.id, "worker-a")
+        self.assertIsNone(
+            self.store.transition(task.id, "worker-b", TaskState.PROVISIONING, TaskState.RUNNING)
+        )
+        self.assertEqual(self.store.get(task.id), claim)
+
+        running = self.store.transition(task.id, "worker-a", TaskState.PROVISIONING, TaskState.RUNNING)
+        self.assertIsNone(
+            self.store.transition(task.id, "worker-a", TaskState.PROVISIONING, TaskState.FAILED)
+        )
+        self.assertEqual(self.store.get(task.id), running)
+
+    def test_transition_rejects_invalid_state_change(self):
+        task = self.store.create()
+        claim = self.store.claim(task.id, "worker-a")
+        with self.assertRaises(InvalidTaskTransition):
+            self.store.transition(task.id, "worker-a", TaskState.PROVISIONING, TaskState.COMPLETED)
+        self.assertEqual(self.store.get(task.id), claim)

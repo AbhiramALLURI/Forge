@@ -1,6 +1,6 @@
 # Forge
 
-Forge is the execution layer for coding agents. Forge currently defines the task lifecycle and supports durable task creation and atomic claims through SQLite.
+Forge is the execution layer for coding agents. Forge currently defines the task lifecycle and supports durable task creation, atomic claims, and worker-owned state transitions through SQLite.
 
 ## Run the tests
 
@@ -33,6 +33,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from forge.task_store import SQLiteTaskStore
+from forge.tasks import TaskState
 
 with TemporaryDirectory() as directory:
     path = Path(directory) / "forge.sqlite3"
@@ -41,6 +42,9 @@ with TemporaryDirectory() as directory:
     print(store.claim(task.id, "worker-a"))
     print(SQLiteTaskStore(path).get(task.id))
     print(store.claim(task.id, "worker-b"))  # None
+    store.transition(task.id, "worker-a", TaskState.PROVISIONING, TaskState.RUNNING)
+    store.transition(task.id, "worker-a", TaskState.RUNNING, TaskState.COMPLETED)
+    print(SQLiteTaskStore(path).get(task.id))
 ```
 
 See the [build log](docs/build-log.md) for the implementation history and the [engineering notes](docs/engineering-notes.md) for the runtime design.

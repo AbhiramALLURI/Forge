@@ -1,4 +1,4 @@
-"""Persist Forge tasks and atomically assign a queued task to a worker."""
+"""Persist Forge tasks and enforce worker ownership on state changes."""
 
 import sqlite3
 from contextlib import closing
@@ -74,3 +74,24 @@ class SQLiteTaskStore:
         if updated == 0:
             return None
         return StoredTask(claimed, worker_id)
+
+    def transition(
+        self, task_id: UUID, worker_id: str, expected_state: TaskState, target: TaskState
+    ) -> StoredTask | None:
+        """Persist an owned transition, or return None if the row no longer matches."""
+        if not worker_id.strip():
+            raise ValueError("worker_id must not be blank")
+
+        next_task = Task(id=task_id, state=expected_state).transition_to(target)
+        with closing(self._connect()) as connection, connection:
+            result = connection.execute(
+                """
+                UPDATE tasks SET state = ?
+                WHERE id = ? AND worker_id = ? AND state = ?
+                """,
+                (next_task.state.value, str(task_id), worker_id, expected_state.value),
+            )
+            updated = result.rowcount
+        if updated == 0:
+            return None
+        return StoredTask(next_task, worker_id)

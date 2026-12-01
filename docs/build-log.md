@@ -49,6 +49,12 @@ Trace `Task().transition_to(TaskState.PROVISIONING)` in the code. The returned s
 | 16 | Matched the task ID, worker ID, and expected state in the UPDATE. | A different worker or a delayed report from an earlier state cannot overwrite current progress. |
 | 17 | Tested successful execution, failure from both active states, invalid jumps, wrong workers, and stale reports. | The tests verify both the state-machine rules and the persisted write conditions. |
 
-## Next checkpoint · Attempts and leases
+## Phase 1 · Attempts and leases
 
-Give each claim an attempt identity and a renewable lease. Use those to recover work when a worker disappears and to reject delayed writes after ownership changes.
+| Step | What we did | Why |
+| --- | --- | --- |
+| 18 | Gave each successful claim a new attempt UUID and a lease that defaults to 30 seconds. | Each run has its own identity, including two runs by the same worker. |
+| 19 | Added heartbeat renewal and required a live lease and matching attempt ID for state writes. | A worker that has lost its lease cannot finish or extend the old attempt. |
+| 20 | Let callers claim expired active tasks again and start a fresh attempt in provisioning. | A stopped worker no longer leaves the task permanently stuck. Existing active rows from before leases are eligible for reclaim. |
+
+Recovery currently happens when a caller tries to claim an expired task. The store keeps the latest attempt. Automatic recovery, retry limits, and attempt history are future work.

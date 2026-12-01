@@ -35,7 +35,7 @@ Use a durable database as the authoritative state store. An in-memory worker los
 
 The Python state machine computes a valid queued-to-provisioning transition. SQLite commits that state and the worker ID together only if the persisted row is still queued. Two workers may both compute valid transitions, but the second write sees a row that no longer matches the condition. The caller gets the claim only after the transaction commits.
 
-An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. Distributed ownership, attempt IDs, leases, and duplicate submissions are future work. If the worker disappears after the claim commits, the task stays in its last persisted state in this increment.
+An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. The store now supports time-limited claims and caller-driven recovery. Multi-host coordination and submission idempotency are future work.
 
 ## Scheduling and execution boundaries
 
@@ -63,4 +63,10 @@ A worker has enough CPU and RAM but no remaining session slots. Can it accept th
 
 ### Recording progress after a claim
 
-The worker supplies the state it observed and the state it wants to record. The state machine rejects illegal moves. For a legal move, SQLite updates the row only if the task ID, worker ID, and expected state still match. A legal move that loses this check returns `None`. For example, a delayed provisioning failure cannot change a task that has already entered running. The worker ID identifies the assignment inside this local store. When Forge adds reassignment, an attempt ID will let it distinguish two executions even if the same worker runs both.
+The worker supplies the state it observed and the state it wants to record. The state machine rejects illegal moves. For a legal move, SQLite updates the row only if the task ID, worker ID, and expected state still match. A legal move that loses this check returns `None`. For example, a delayed provisioning failure cannot change a task that has already entered running. The worker ID identifies the assignment inside this local store. The attempt ID and a live lease are also required on each write, so SQLite can distinguish two executions even when the same worker runs both.
+
+### How an expired attempt is recovered
+
+The store takes SQLite's write lock before reading its clock, so time spent waiting for the lock cannot extend an expired lease. A heartbeat renews a lease only while it is live. At the expiry timestamp the attempt loses permission to update the task. A later claim can start another attempt from provisioning with a fresh UUID. Recovery is a claim operation and the normal worker transition rules still apply within each attempt. Terminal rows keep their attempt ID and release the lease.
+
+A lease controls whose writes the store accepts. An expired worker process can still be running. External side effects need their own deduplication. The local clock is injectable so tests can exercise the expiry boundary without sleeping.

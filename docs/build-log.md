@@ -58,3 +58,13 @@ Trace `Task().transition_to(TaskState.PROVISIONING)` in the code. The returned s
 | 20 | Let callers claim expired active tasks again and start a fresh attempt in provisioning. | A stopped worker no longer leaves the task permanently stuck. Existing active rows from before leases are eligible for reclaim. |
 
 Recovery currently happens when a caller tries to claim an expired task. The store keeps the latest attempt. Automatic recovery, retry limits, and attempt history are future work.
+
+## Phase 1 · Attempt history, retry limits, and automatic recovery
+
+| Step | What we did | Why |
+| --- | --- | --- |
+| 21 | Added a numbered attempt history in SQLite. A claim and its attempt row commit together. | Reassignment no longer erases the previous worker's identity or outcome. |
+| 22 | Persisted a per-task retry budget of three total attempts by default. Expiry closes the attempt, and the sweep requeues the task while budget remains. | A worker can disappear without leaving the task stuck or causing unlimited retries. |
+| 23 | Added a periodic recovery process. Claims now start only from queued. | The recovery transaction makes the retry decision even when no worker asks for the expired task. |
+
+The older store kept only the latest attempt. The migration preserves that attempt when its ID is available and leaves unknown timestamps empty. Attempt numbers start with the history we can recover. The recovery process must be running against the workers' SQLite file for automatic sweeps.

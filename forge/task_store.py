@@ -18,6 +18,18 @@ class StoredTask:
     worker_id: str | None
     attempt_id: UUID | None = None
     lease_expires_at: float | None = None
+    max_attempts: int = 3
+    failure_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TaskAttempt:
+    id: UUID
+    number: int
+    worker_id: str
+    started_at: float | None
+    finished_at: float | None
+    outcome: str | None
 
 
 class SQLiteTaskStore:
@@ -39,18 +51,51 @@ class SQLiteTaskStore:
                     state TEXT NOT NULL,
                     worker_id TEXT,
                     attempt_id TEXT,
-                    lease_expires_at REAL
+                    lease_expires_at REAL,
+                    max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+                    failure_reason TEXT
                 )
                 """
             )
             columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
-            if "attempt_id" not in columns:
-                connection.execute("ALTER TABLE tasks ADD COLUMN attempt_id TEXT")
-            if "lease_expires_at" not in columns:
-                connection.execute("ALTER TABLE tasks ADD COLUMN lease_expires_at REAL")
+            additions = {
+                "attempt_id": "TEXT",
+                "lease_expires_at": "REAL",
+                "max_attempts": "INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0)",
+                "failure_reason": "TEXT",
+            }
+            for name, definition in additions.items():
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_attempts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    task_id TEXT NOT NULL REFERENCES tasks(id),
+                    number INTEGER NOT NULL,
+                    worker_id TEXT NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    outcome TEXT CHECK (outcome IN ('completed', 'failed', 'expired')),
+                    UNIQUE (task_id, number)
+                )
+                """
+            )
+            if "max_attempts" not in columns and "attempt_id" in columns:
+                connection.execute(
+                    """
+                    INSERT INTO task_attempts (id, task_id, number, worker_id, outcome)
+                    SELECT attempt_id, id, 1, worker_id,
+                           CASE WHEN state IN ('completed', 'failed') THEN state END
+                    FROM tasks WHERE attempt_id IS NOT NULL
+                    """
+                )
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._path)
+        connection = sqlite3.connect(self._path)
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -59,12 +104,14 @@ class SQLiteTaskStore:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
 
-    def create(self) -> Task:
+    def create(self, *, max_attempts: int = 3) -> Task:
+        if type(max_attempts) is not int or max_attempts < 1:
+            raise ValueError("max_attempts must be a positive integer")
         task = Task()
         with self._write() as connection:
             connection.execute(
-                "INSERT INTO tasks (id, state) VALUES (?, ?)",
-                (str(task.id), task.state.value),
+                "INSERT INTO tasks (id, state, max_attempts) VALUES (?, ?, ?)",
+                (str(task.id), task.state.value, max_attempts),
             )
         return task
 
@@ -74,48 +121,106 @@ class SQLiteTaskStore:
 
     def _read(self, connection: sqlite3.Connection, task_id: UUID) -> StoredTask | None:
         row = connection.execute(
-            "SELECT state, worker_id, attempt_id, lease_expires_at FROM tasks WHERE id = ?",
+            """
+            SELECT state, worker_id, attempt_id, lease_expires_at, max_attempts, failure_reason
+            FROM tasks WHERE id = ?
+            """,
             (str(task_id),),
         ).fetchone()
         if row is None:
             return None
-        state, worker_id, attempt_id, expiry = row
+        state, worker_id, attempt_id, expiry, max_attempts, failure_reason = row
         return StoredTask(
             Task(id=task_id, state=TaskState(state)),
             worker_id,
             UUID(attempt_id) if attempt_id is not None else None,
             expiry,
+            max_attempts,
+            failure_reason,
         )
 
+    def list_attempts(self, task_id: UUID) -> list[TaskAttempt]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT id, number, worker_id, started_at, finished_at, outcome
+                FROM task_attempts WHERE task_id = ? ORDER BY number
+                """,
+                (str(task_id),),
+            ).fetchall()
+        return [TaskAttempt(UUID(attempt_id), *details) for attempt_id, *details in rows]
+
     def claim(self, task_id: UUID, worker_id: str) -> StoredTask | None:
-        """Start a fresh attempt for queued work or an expired active attempt."""
+        """Start an attempt for a queued task with budget remaining."""
         if not worker_id.strip():
             raise ValueError("worker_id must not be blank")
 
         queued = Task(id=task_id)
         claimed = queued.transition_to(TaskState.PROVISIONING)
-        attempt_id = uuid4()
+        attempt_id = str(uuid4())
         with self._write() as connection:
             now = self._clock()
-            expiry = now + self._lease_seconds
+            attempt_count = self._attempt_count(connection, str(task_id))
             result = connection.execute(
                 """
                 UPDATE tasks
                 SET state = ?, worker_id = ?, attempt_id = ?, lease_expires_at = ?
-                WHERE id = ? AND (
-                    state = ?
-                    OR (state IN (?, ?) AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
-                )
+                WHERE id = ? AND state = ? AND max_attempts > ?
                 """,
                 (
-                    claimed.state.value, worker_id, str(attempt_id), expiry, str(task_id),
-                    queued.state.value, TaskState.PROVISIONING.value, TaskState.RUNNING.value, now,
+                    claimed.state.value, worker_id, attempt_id, now + self._lease_seconds,
+                    str(task_id), queued.state.value, attempt_count,
                 ),
             )
-            updated = result.rowcount
-        if updated == 0:
-            return None
-        return StoredTask(claimed, worker_id, attempt_id, expiry)
+            if result.rowcount == 0:
+                return None
+            connection.execute(
+                """
+                INSERT INTO task_attempts (id, task_id, number, worker_id, started_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (attempt_id, str(task_id), attempt_count + 1, worker_id, now),
+            )
+            return self._read(connection, task_id)
+
+    def _attempt_count(self, connection: sqlite3.Connection, task_id: str) -> int:
+        return connection.execute(
+            "SELECT COUNT(*) FROM task_attempts WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
+
+    def recover_expired(self) -> int:
+        """Close expired attempts and requeue or fail their tasks in one transaction."""
+        with self._write() as connection:
+            now = self._clock()
+            rows = connection.execute(
+                """
+                SELECT id, attempt_id, max_attempts FROM tasks
+                WHERE state IN (?, ?) AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                """,
+                (TaskState.PROVISIONING.value, TaskState.RUNNING.value, now),
+            ).fetchall()
+            for task_id, attempt_id, max_attempts in rows:
+                self._finish_attempt(connection, attempt_id, "expired", now)
+                exhausted = self._attempt_count(connection, task_id) >= max_attempts
+                state = TaskState.FAILED if exhausted else TaskState.QUEUED
+                reason = "retry_limit_exhausted" if exhausted else None
+                connection.execute(
+                    """
+                    UPDATE tasks SET state = ?, failure_reason = ?,
+                        worker_id = NULL, attempt_id = NULL, lease_expires_at = NULL
+                    WHERE id = ?
+                    """,
+                    (state.value, reason, task_id),
+                )
+            return len(rows)
+
+    def _finish_attempt(
+        self, connection: sqlite3.Connection, attempt_id: str | None, outcome: str, now: float
+    ) -> None:
+        connection.execute(
+            "UPDATE task_attempts SET outcome = ?, finished_at = ? WHERE id = ?",
+            (outcome, now, attempt_id),
+        )
 
     def heartbeat(self, task_id: UUID, worker_id: str, attempt_id: UUID) -> bool:
         """Extend the current attempt's live lease."""
@@ -145,19 +250,23 @@ class SQLiteTaskStore:
 
         next_task = Task(id=task_id, state=expected_state).transition_to(target)
         terminal = next_task.state in (TaskState.COMPLETED, TaskState.FAILED)
+        failure_reason = "worker_reported_failure" if target == TaskState.FAILED else None
         with self._write() as connection:
+            now = self._clock()
             result = connection.execute(
                 """
                 UPDATE tasks
-                SET state = ?, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
+                SET state = ?, failure_reason = ?, lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END
                 WHERE id = ? AND worker_id = ? AND state = ?
                     AND attempt_id = ? AND lease_expires_at > ?
                 """,
                 (
-                    next_task.state.value, terminal, str(task_id), worker_id,
-                    expected_state.value, str(attempt_id), self._clock(),
+                    next_task.state.value, failure_reason, terminal, str(task_id), worker_id,
+                    expected_state.value, str(attempt_id), now,
                 ),
             )
             if result.rowcount == 0:
                 return None
+            if terminal:
+                self._finish_attempt(connection, str(attempt_id), target.value, now)
             return self._read(connection, task_id)

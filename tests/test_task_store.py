@@ -85,7 +85,8 @@ class SQLiteTaskStoreTests(TestCase):
                     )
                     expiry = claim.lease_expires_at if target == TaskState.RUNNING else None
                     expected = StoredTask(
-                        Task(id=task.id, state=target), "worker-a", claim.attempt_id, expiry
+                        Task(id=task.id, state=target), "worker-a", claim.attempt_id, expiry,
+                        failure_reason="worker_reported_failure" if target == TaskState.FAILED else None,
                     )
                     self.assertEqual(result, expected)
                     self.assertEqual(self.store.get(task.id), expected)
@@ -153,6 +154,8 @@ class SQLiteTaskStoreTests(TestCase):
             task.id, "worker-a", TaskState.RUNNING, TaskState.COMPLETED,
             attempt_id=first.attempt_id,
         ))
+        self.assertIsNone(store.claim(task.id, "worker-a"))
+        self.assertEqual(store.recover_expired(), 1)
         second = store.claim(task.id, "worker-a")
         self.assertNotEqual(first.attempt_id, second.attempt_id)
         self.assertEqual(second.task, Task(id=task.id, state=TaskState.PROVISIONING))
@@ -182,4 +185,94 @@ class SQLiteTaskStoreTests(TestCase):
 
         store = SQLiteTaskStore(legacy_path)
         self.assertEqual(store.get(task_id), StoredTask(Task(task_id, TaskState.RUNNING), "legacy-worker"))
+        self.assertEqual(store.recover_expired(), 1)
         self.assertIsNotNone(store.claim(task_id, "worker-a").attempt_id)
+
+    def test_recovery_requeues_once_and_retains_attempt_outcomes(self):
+        now = 100.0
+        store = SQLiteTaskStore(self.path, lease_seconds=10, clock=lambda: now)
+        task = store.create()
+        first = store.claim(task.id, "worker-a")
+        now = 105.0
+        self.assertTrue(store.heartbeat(task.id, "worker-a", first.attempt_id))
+        now = 110.0
+        self.assertEqual(store.recover_expired(), 0)
+
+        now = 115.0
+        self.assertEqual(store.recover_expired(), 1)
+        self.assertEqual(store.recover_expired(), 0)
+        self.assertEqual(store.get(task.id), StoredTask(task, None))
+        second = store.claim(task.id, "worker-b")
+        store.transition(
+            task.id, "worker-b", TaskState.PROVISIONING, TaskState.RUNNING,
+            attempt_id=second.attempt_id,
+        )
+        self.assertIsNone(store.transition(
+            task.id, "worker-a", TaskState.RUNNING, TaskState.COMPLETED,
+            attempt_id=first.attempt_id,
+        ))
+        store.transition(
+            task.id, "worker-b", TaskState.RUNNING, TaskState.COMPLETED,
+            attempt_id=second.attempt_id,
+        )
+
+        attempts = SQLiteTaskStore(self.path).list_attempts(task.id)
+        self.assertEqual([attempt.number for attempt in attempts], [1, 2])
+        self.assertEqual([attempt.id for attempt in attempts], [first.attempt_id, second.attempt_id])
+        self.assertEqual([attempt.worker_id for attempt in attempts], ["worker-a", "worker-b"])
+        self.assertEqual([attempt.outcome for attempt in attempts], ["expired", "completed"])
+        self.assertEqual([attempt.started_at for attempt in attempts], [100.0, 115.0])
+        self.assertEqual([attempt.finished_at for attempt in attempts], [115.0, 115.0])
+
+    def test_recovery_fails_task_when_last_attempt_expires(self):
+        now = 100.0
+        store = SQLiteTaskStore(self.path, lease_seconds=10, clock=lambda: now)
+        task = store.create(max_attempts=2)
+        for _ in range(2):
+            self.assertIsNotNone(store.claim(task.id, "worker-a"))
+            now += 10
+            self.assertEqual(store.recover_expired(), 1)
+
+        saved = store.get(task.id)
+        self.assertEqual(saved.task.state, TaskState.FAILED)
+        self.assertEqual(saved.failure_reason, "retry_limit_exhausted")
+        self.assertEqual(saved.max_attempts, 2)
+        self.assertIsNone(store.claim(task.id, "worker-b"))
+        self.assertEqual([attempt.outcome for attempt in store.list_attempts(task.id)], ["expired"] * 2)
+
+    def test_worker_failure_closes_attempt_without_requeue(self):
+        task = self.store.create()
+        claim = self.store.claim(task.id, "worker-a")
+        self.store.transition(
+            task.id, "worker-a", TaskState.PROVISIONING, TaskState.FAILED,
+            attempt_id=claim.attempt_id,
+        )
+        self.assertEqual(self.store.list_attempts(task.id)[0].outcome, "failed")
+        self.assertEqual(self.store.recover_expired(), 0)
+        self.assertIsNone(self.store.claim(task.id, "worker-b"))
+
+    def test_migration_backfills_only_the_attempt_still_present(self):
+        legacy_path = self.path.with_name("lease-era.sqlite3")
+        task_id, attempt_id = uuid4(), uuid4()
+        with sqlite3.connect(legacy_path) as connection:
+            connection.execute(
+                """
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY, state TEXT, worker_id TEXT,
+                    attempt_id TEXT, lease_expires_at REAL
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO tasks VALUES (?, ?, ?, ?, ?)",
+                (str(task_id), "running", "legacy-worker", str(attempt_id), 90.0),
+            )
+
+        store = SQLiteTaskStore(legacy_path, clock=lambda: 100.0)
+        self.assertEqual(store.list_attempts(task_id)[0].id, attempt_id)
+        self.assertIsNone(store.list_attempts(task_id)[0].started_at)
+        self.assertEqual(store.recover_expired(), 1)
+        store.claim(task_id, "worker-a")
+        attempts = SQLiteTaskStore(legacy_path).list_attempts(task_id)
+        self.assertEqual([attempt.number for attempt in attempts], [1, 2])
+        self.assertEqual([attempt.outcome for attempt in attempts], ["expired", None])

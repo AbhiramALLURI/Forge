@@ -35,7 +35,7 @@ Use a durable database as the authoritative state store. An in-memory worker los
 
 The Python state machine computes a valid queued-to-provisioning transition. SQLite commits that state and the worker ID together only if the persisted row is still queued. Two workers may both compute valid transitions, but the second write sees a row that no longer matches the condition. The caller gets the claim only after the transaction commits.
 
-An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. The store now supports time-limited claims and caller-driven recovery. Multi-host coordination and submission idempotency are future work.
+An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. The store supports time-limited claims and periodic recovery. Multi-host coordination and submission idempotency are future work.
 
 ## Scheduling and execution boundaries
 
@@ -67,6 +67,10 @@ The worker supplies the state it observed and the state it wants to record. The 
 
 ### How an expired attempt is recovered
 
-The store takes SQLite's write lock before reading its clock, so time spent waiting for the lock cannot extend an expired lease. A heartbeat renews a lease only while it is live. At the expiry timestamp the attempt loses permission to update the task. A later claim can start another attempt from provisioning with a fresh UUID. Recovery is a claim operation and the normal worker transition rules still apply within each attempt. Terminal rows keep their attempt ID and release the lease.
+The store takes SQLite's write lock before reading its clock, so time spent waiting for the lock cannot extend an expired lease. A heartbeat renews a lease only while it is live. At the expiry timestamp the attempt loses permission to update the task. The recovery sweep closes the attempt as expired and either requeues the task or fails it when its budget is used up. A worker claims requeued work with a fresh UUID. The recovery sweep applies the retry policy, and normal worker transitions continue to use the state machine. Terminal rows keep their attempt ID and release the lease.
 
 A lease controls whose writes the store accepts. An expired worker process can still be running. External side effects need their own deduplication. The local clock is injectable so tests can exercise the expiry boundary without sleeping.
+
+### Why attempt history and recovery share a transaction
+
+A task row answers what is happening now. Attempt rows explain how it got there. The sweep checks deadlines under SQLite's write lock, closes the expired attempt, and changes the task state in the same transaction. Two sweeps cannot both close the same attempt. A heartbeat that renewed the lease before the sweep acquired the lock keeps the task active. A worker-reported failure closes the task immediately. Only lease expiry uses the automatic retry budget.

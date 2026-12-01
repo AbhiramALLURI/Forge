@@ -1,6 +1,6 @@
 # Forge
 
-Forge is the execution layer for coding agents. Forge currently defines the task lifecycle and supports durable task creation, atomic claims, attempt IDs, renewable leases, and worker-owned state transitions through SQLite.
+Forge is the execution layer for coding agents. Forge currently defines the task lifecycle and supports durable task creation, atomic claims, attempt IDs, renewable leases, attempt history, and periodic recovery through SQLite.
 
 ## Run the tests
 
@@ -54,5 +54,15 @@ with TemporaryDirectory() as directory:
     )
     print(SQLiteTaskStore(path).get(task.id))
 ```
+
+## Run automatic recovery
+
+Start the recovery process against the same local SQLite file your workers use:
+
+```sh
+python3 -m forge.recovery ./forge.sqlite3 --interval 5
+```
+
+The process checks immediately and then every five seconds by default. It requeues tasks whose lease expired, up to the task's attempt limit. Set the limit with `store.create(max_attempts=3)`. Three total attempts is the default. Use `store.list_attempts(task.id)` to see the ordered history, or `store.recover_expired()` for a single sweep. Stop the process with Ctrl+C.
 
 See the [build log](docs/build-log.md) for the implementation history and the [engineering notes](docs/engineering-notes.md) for the runtime design.

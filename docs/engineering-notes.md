@@ -1,0 +1,56 @@
+# Forge engineering notes
+
+Start with the [build log](build-log.md) to see which pieces are implemented. The current code defines the lifecycle. The runtime flow below captures the design direction.
+
+## From agent intent to task result
+
+1. An agent or client asks Forge to perform a unit of work. The request carries tenant identity and enough information to describe the work and its resource needs.
+2. The control plane records the task and makes it available to workers. A scheduler considers CPU, memory, and available session slots.
+3. A worker claims the task, provisions an isolated workspace, and executes the permitted work.
+4. Forge records the outcome and exposes task status and authorized artifacts to the caller.
+
+| Component | Responsibility |
+| --- | --- |
+| Agent and model | Interpret the issue, select tools, propose edits, and decide how to respond to test feedback. |
+| Control plane | Accept tasks, maintain authoritative state, and coordinate ownership and recovery. |
+| Worker and sandbox | Provision a workspace, enforce execution policy, execute work, and collect results. |
+| Tool registry and model adapters | Describe available capabilities, expose the tools needed for a task, and translate provider-specific interfaces at the boundary. |
+
+## State, ownership, and retries
+
+| Concept | Meaning in Forge |
+| --- | --- |
+| Task ID | Stable identity for one logical task. |
+| Submission idempotency key | A caller-supplied key scoped to a tenant. Repeating the same submission should resolve to the existing task. Reusing the key with different input should yield a conflict. |
+| Attempt ID | Identity for a particular execution of a task. A retry gets a fresh attempt so its ownership, logs, and outcome are traceable. |
+| Atomic claim | Verify that the task is queued and record the new owner in one database operation or transaction. Only one competing worker should succeed. |
+| Heartbeat and lease | A heartbeat renews a worker's time-limited claim. Expiry allows recovery even when a worker has stalled or lost connectivity. |
+| Stale update rejection | A renewed or completed attempt must still hold the current claim. Check the attempt identity and lease conditions on the write so a former owner cannot overwrite the current result. |
+
+Suppose worker A claims a task and loses connectivity while running tests. When its lease expires, a recovery policy can permit worker B to start a new attempt. If A reconnects and reports success, the store rejects its write because A no longer owns the claim. Any external side effect needs its own idempotency or deduplication mechanism because A's process might still have run.
+
+Use a durable database as the authoritative state store. An in-memory worker loses state on restart. A queue or cache can help deliver work and speed up reads. The task record and conditional claim let workers reconcile duplicate deliveries or restarts. The current Python model treats `failed` as terminal. Retry and lease expiry semantics are future design work.
+
+## Scheduling and execution boundaries
+
+Filter workers by all required resource dimensions, then choose among eligible workers using available headroom and active sessions. A worker can have spare CPU and RAM while its session slots are full. Reserve capacity when assigning work so concurrent decisions account for the same limits. Backpressure keeps demand within system capacity by bounding admission or delaying work when no worker can take it.
+
+The design discussion favored workspace-scoped file operations and bounded test execution. Credentials, host files, and other tenants' processes need separate access boundaries. Treat network access as an explicit capability because a subprocess can send workspace data or fetch additional code. Containers share the host kernel, so the isolation design must account for untrusted workloads across the filesystem, process visibility, credentials, network, and resource limits. The first lifecycle increment runs entirely in Python.
+
+## AI engineering concepts connected to Forge
+
+| Topic | How it applies |
+| --- | --- |
+| Model-agnostic harness | Provider adapters translate message and tool formats. Task identity, sandbox policy, and telemetry live in the runtime so switching models preserves execution semantics. |
+| API, MCP, and code mode | An API exposes application operations. MCP standardizes how a client discovers and calls server capabilities. Code mode is an execution pattern where a model can compose multiple permitted calls in code. MCP tools can be made available through that pattern. |
+| Tool discovery and context budgets | Use task intent and policy to select relevant capabilities, then provide the model with the matching schemas. Keep stable internal tool IDs or explicit bindings so provider naming changes are handled in the registry. |
+| Agent loop and retries | A coding agent can locate relevant files, patch, test, and revise using test output. Track agent retries separately from infrastructure retries so quality failures and worker failures can be measured independently. |
+| Evaluation | For the coding agent, compare issue resolution rates, steps, and cost across models or retry budgets. For Forge, measure task success, throughput, queue delay, execution latency, and cost per task under a defined workload. Track infrastructure failure modes by attempt. |
+
+### Recall exercise
+
+Two workers both load the same queued task. Where should Forge enforce ownership? In the database claim. Both workers can calculate a valid next state locally.
+
+A client times out and submits the same request again. Which identifier prevents a duplicate task? The submission idempotency key. The attempt ID identifies a run after the task exists.
+
+A worker has enough CPU and RAM but no remaining session slots. Can it accept the task? It must wait for capacity or let another eligible worker take it.

@@ -1,6 +1,6 @@
 # Forge
 
-Forge is the execution layer for coding agents. This first increment defines the task lifecycle in plain Python.
+Forge is the execution layer for coding agents. Forge currently defines the task lifecycle and supports durable task creation and atomic claims through SQLite.
 
 ## Run the tests
 
@@ -24,4 +24,23 @@ Start with `forge/tasks.py`. A submitted task starts queued and keeps its ID as 
 
 Each transition returns a new snapshot of the task. This lets callers reason about the old and new states separately. Check `tests/test_tasks.py` to see all 25 state pairs exercised.
 
-The next increment will persist tasks. When workers eventually claim queued tasks concurrently, the repository will need an atomic conditional update. Two callers can both hold a valid queued snapshot, so the state machine alone cannot decide which caller owns the claim.
+## Try a durable claim
+
+Run from the repository root with Python 3.10 or newer.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from forge.task_store import SQLiteTaskStore
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "forge.sqlite3"
+    store = SQLiteTaskStore(path)
+    task = store.create()
+    print(store.claim(task.id, "worker-a"))
+    print(SQLiteTaskStore(path).get(task.id))
+    print(store.claim(task.id, "worker-b"))  # None
+```
+
+See the [build log](docs/build-log.md) for the implementation history and the [engineering notes](docs/engineering-notes.md) for the runtime design.

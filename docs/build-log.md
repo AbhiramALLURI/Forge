@@ -32,6 +32,15 @@ python3 -m unittest discover -s tests -v
 
 Trace `Task().transition_to(TaskState.PROVISIONING)` in the code. The returned snapshot retains the UUID and has the new state. The original snapshot remains queued. That explains why two workers can independently produce valid provisioning snapshots and why the database must decide which worker owns the task.
 
-## Next checkpoint · Durable storage and atomic claim
+## Phase 1 · Durable storage and atomic claim
 
-Persist the task so it survives a process restart. Implement a claim that changes the state only while the persisted task is queued. Verify that two competing workers produce one successful claim. Record the storage choice, the transaction boundary, and the observed test results here when the increment lands.
+| Step | What we did | Why |
+| --- | --- | --- |
+| 11 | Added [SQLiteTaskStore](../forge/task_store.py) using a local database file. | We can verify persistence and concurrent claims using the Python standard library on a laptop without Docker. |
+| 12 | Added task creation and lookup. | A separate store instance can recover a task's UUID, state, and assigned worker from disk. |
+| 13 | Made a single conditional UPDATE move a queued task to provisioning and record the worker. | The database checks the current state at the moment of the write. The row count tells the caller whether it acquired the task. |
+| 14 | Added [storage tests](../tests/test_task_store.py) for reopening the database, competing workers, missing tasks, and blank worker IDs. | The concurrent test starts two workers with separate connections and verifies one winner and durable ownership. All nine tests passed locally. |
+
+## Next checkpoint · Worker-owned transitions
+
+Persist the remaining lifecycle transitions so the worker that holds a claim can record progress and completion. Attempt IDs and leases will let Forge recover abandoned work and reject updates from a stale attempt.

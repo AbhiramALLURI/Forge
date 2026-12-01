@@ -1,6 +1,6 @@
 # Forge engineering notes
 
-Start with the [build log](build-log.md) to see which pieces are implemented. The current code defines the lifecycle. The runtime flow below captures the design direction.
+Start with the [build log](build-log.md) to see which pieces are implemented. The current code defines the lifecycle and implements durable task creation, lookup, and atomic claims in SQLite. The runtime flow below captures the design direction.
 
 ## From agent intent to task result
 
@@ -30,6 +30,12 @@ Start with the [build log](build-log.md) to see which pieces are implemented. Th
 Suppose worker A claims a task and loses connectivity while running tests. When its lease expires, a recovery policy can permit worker B to start a new attempt. If A reconnects and reports success, the store rejects its write because A no longer owns the claim. Any external side effect needs its own idempotency or deduplication mechanism because A's process might still have run.
 
 Use a durable database as the authoritative state store. An in-memory worker loses state on restart. A queue or cache can help deliver work and speed up reads. The task record and conditional claim let workers reconcile duplicate deliveries or restarts. The current Python model treats `failed` as terminal. Retry and lease expiry semantics are future design work.
+
+### Why the SQLite claim works
+
+The Python state machine computes a valid queued-to-provisioning transition. SQLite commits that state and the worker ID together only if the persisted row is still queued. Two workers may both compute valid transitions, but the second write sees a row that no longer matches the condition. The caller gets the claim only after the transaction commits.
+
+An unavailable claim returns `None` for either a missing task or one that has already moved past queued. A database error propagates to the caller so a storage failure can be handled separately. The SQLite implementation is for a local database file shared by connections on one host. Distributed ownership, attempt IDs, leases, and duplicate submissions are future work. If the worker disappears after the claim commits, the task stays in provisioning in this increment.
 
 ## Scheduling and execution boundaries
 

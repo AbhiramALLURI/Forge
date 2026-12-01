@@ -1,0 +1,37 @@
+# Forge build log
+
+Forge is a model-agnostic execution layer for coding agents. The agent chooses actions. Forge manages the lifecycle of the work, assigns it to workers, and will provide a controlled environment for execution. See the [engineering notes](engineering-notes.md) for the reasoning behind the design.
+
+## Phase 0 · Scope and architecture
+
+| Step | What we did | Why |
+| --- | --- | --- |
+| 1 | Chose a cloud-native coding harness for Forge. | This gives us a project focused on task execution, isolation, scheduling, and observability. A coding agent can later serve as a client of that runtime. |
+| 2 | Walked through worker failure, duplicate submission, and concurrent claims. | A worker can disappear or pause during a subprocess, overload, or network delay. Durable state and explicit ownership let the system recover and reject stale updates. |
+| 3 | Discussed execution policy and a shared worker's isolation boundaries. | Repository code and test commands can read files, start processes, and make network requests. The runtime needs explicit policies for those capabilities. |
+| 4 | Practiced assigning work using available CPU, memory, and session slots. | Capacity is multidimensional. A worker needs sufficient resources in every required dimension before it can accept a task. |
+| 5 | Chose the task lifecycle as the first implementation milestone. | It defines which state changes are valid before persistence, concurrency, and sandbox failures enter the design. Plain Python also lets us develop and run the tests without Docker. |
+
+## Phase 1 · Task lifecycle
+
+| Step | What we did | Why |
+| --- | --- | --- |
+| 6 | Introduced a UUID for each task and made new tasks start in `queued`. | Task identity stays stable across every transition. |
+| 7 | Defined five states and encoded allowed transitions in [forge/tasks.py](../forge/tasks.py). | Provisioning and execution can fail independently. Keeping the rules in one place makes the model easy to inspect and test. |
+| 8 | Used a frozen dataclass and returned a new snapshot from each transition. | A caller can retain the original state while using the updated snapshot. |
+| 9 | Added five unit tests in [tests/test_tasks.py](../tests/test_tasks.py). | They cover distinct IDs, identity preservation, all 25 source and target pairs, and rejection of raw strings. |
+| 10 | Imported the lifecycle module, tests, and README into the empty GitHub repository on `main`. | The implementation and its history now live together. All five tests passed locally and the four imported files were verified at [the import revision](https://github.com/AbhiramALLURI/Forge/commit/321f3223f4c32b376f74300cf85c6ff8283fa49b). |
+
+### Reproduce the checkpoint
+
+From the repository root:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+Trace `Task().transition_to(TaskState.PROVISIONING)` in the code. The returned snapshot retains the UUID and has the new state. The original snapshot remains queued. That explains why two workers can independently produce valid provisioning snapshots and why the database must decide which worker owns the task.
+
+## Next checkpoint · Durable storage and atomic claim
+
+Persist the task so it survives a process restart. Implement a claim that changes the state only while the persisted task is queued. Verify that two competing workers produce one successful claim. Record the storage choice, the transaction boundary, and the observed test results here when the increment lands.

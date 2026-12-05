@@ -3,15 +3,32 @@
 import logging
 import subprocess
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from uuid import UUID
 
 from forge.execution_spec import ExecutionSpec
 
 
-def run_report(spec: ExecutionSpec, attempt_id: UUID, output_root: Path) -> Path:
+class ReportStopped(subprocess.SubprocessError):
+    """The worker asked the adapter to stop this attempt."""
+
+
+def run_report(
+    spec: ExecutionSpec,
+    attempt_id: UUID,
+    output_root: Path,
+    *,
+    stop: Event | None = None,
+) -> Path:
     """Run one report attempt and return the path to its output."""
     if spec.workload != "report":
         raise ValueError("the Docker adapter supports the report workload")
+
+    if stop is None:
+        stop = Event()
+    if stop.is_set():
+        raise ReportStopped("report attempt stopped before launch")
 
     output_dir = (output_root / str(attempt_id)).resolve()
     if "," in str(output_dir):
@@ -27,17 +44,30 @@ def run_report(spec: ExecutionSpec, attempt_id: UUID, output_root: Path) -> Path
         "forge-report:dev", *spec.arguments,
     ]
 
-    try:
-        subprocess.run(command, check=True, timeout=spec.timeout_seconds)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt):
-        # Ending the client does not guarantee the daemon stopped the container.
+    deadline = monotonic() + spec.timeout_seconds
+    with subprocess.Popen(command) as process:
         try:
-            subprocess.run(
-                ["docker", "rm", "-f", container_name], check=True, timeout=5,
-            )
-        except (subprocess.SubprocessError, OSError):
-            logging.warning("Could not confirm removal of container %s", container_name)
-        raise
+            while process.poll() is None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, spec.timeout_seconds)
+                if stop.wait(min(0.1, remaining)):
+                    raise ReportStopped("report attempt stopped")
+
+            if stop.is_set():
+                raise ReportStopped("report attempt stopped")
+            if process.returncode != 0:
+                raise subprocess.CalledProcessError(process.returncode, command)
+        except (ReportStopped, subprocess.TimeoutExpired, KeyboardInterrupt):
+            # Stop the client and ask the daemon to remove the named container.
+            process.kill()
+            try:
+                subprocess.run(
+                    ["docker", "rm", "-f", container_name], check=True, timeout=5,
+                )
+            except (subprocess.SubprocessError, OSError):
+                logging.warning("Could not confirm removal of container %s", container_name)
+            raise
 
     report = output_dir / "report.json"
     if not report.is_file():

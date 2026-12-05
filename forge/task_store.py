@@ -310,6 +310,22 @@ class SQLiteTaskStore:
             "SELECT COUNT(*) FROM task_attempts WHERE task_id = ?", (task_id,)
         ).fetchone()[0]
 
+    @property
+    def docker_scope(self) -> str:
+        """Identify the database path without exposing it in Docker labels."""
+        return sha256(str(self._path).encode("utf-8")).hexdigest()
+
+    def owns_live_attempt(self, task_id: UUID, attempt_id: UUID) -> bool:
+        """Check whether the attempt still owns a live claim."""
+        task = self.get(task_id)
+        return (
+            task is not None
+            and task.attempt_id == attempt_id
+            and task.task.state in (TaskState.PROVISIONING, TaskState.RUNNING)
+            and task.lease_expires_at is not None
+            and task.lease_expires_at > self._clock()
+        )
+
     def recover_expired(self) -> int:
         """Close expired attempts and requeue or fail their tasks in one transaction."""
         with self._write() as connection:

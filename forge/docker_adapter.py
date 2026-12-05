@@ -9,6 +9,11 @@ from uuid import UUID
 
 from forge.execution_spec import ExecutionSpec
 
+FORGE_SCOPE_LABEL = "io.forge.scope"
+FORGE_TASK_LABEL = "io.forge.task"
+FORGE_ATTEMPT_LABEL = "io.forge.attempt"
+
+
 
 class ReportStopped(subprocess.SubprocessError):
     """The worker asked the adapter to stop this attempt."""
@@ -20,6 +25,7 @@ def run_report(
     output_root: Path,
     *,
     stop: Event | None = None,
+    ownership: tuple[str, UUID] | None = None,
 ) -> Path:
     """Run one report attempt and return the path to its output."""
     if spec.workload != "report":
@@ -36,10 +42,19 @@ def run_report(
     output_dir.mkdir(parents=True, exist_ok=False)
 
     container_name = f"forge-report-{attempt_id}"
+    labels = []
+    if ownership is not None:
+        scope, task_id = ownership
+        labels = [
+            "--label", f"{FORGE_SCOPE_LABEL}={scope}",
+            "--label", f"{FORGE_TASK_LABEL}={task_id}",
+            "--label", f"{FORGE_ATTEMPT_LABEL}={attempt_id}",
+        ]
     command = [
         "docker", "run", "--rm", "--pull", "never",
         "--name", container_name,
         "--network", "none",
+        *labels,
         "--mount", f"type=bind,source={output_dir},target=/output",
         "forge-report:dev", *spec.arguments,
     ]

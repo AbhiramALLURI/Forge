@@ -73,7 +73,10 @@ def run_once(
         try:
             if job.payload.get("job") == "sandbox":
                 spec = ExecutionSpec.from_payload(job.payload)
-                report = run_report(spec, attempt_id, output_root, stop=stop)
+                report = run_report(
+                    spec, attempt_id, output_root,
+                    stop=stop, ownership=(store.docker_scope, task_id),
+                )
                 result = {"report_path": str(report)}
             else:
                 result = run_demo(job.payload, stop)

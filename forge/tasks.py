@@ -11,14 +11,16 @@ class TaskState(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 _ALLOWED_TRANSITIONS = {
-    TaskState.QUEUED: frozenset({TaskState.PROVISIONING}),
-    TaskState.PROVISIONING: frozenset({TaskState.RUNNING, TaskState.FAILED}),
-    TaskState.RUNNING: frozenset({TaskState.COMPLETED, TaskState.FAILED}),
+    TaskState.QUEUED: frozenset({TaskState.PROVISIONING, TaskState.CANCELLED}),
+    TaskState.PROVISIONING: frozenset({TaskState.RUNNING, TaskState.FAILED, TaskState.CANCELLED}),
+    TaskState.RUNNING: frozenset({TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED}),
     TaskState.COMPLETED: frozenset(),
     TaskState.FAILED: frozenset(),
+    TaskState.CANCELLED: frozenset(),
 }
 
 

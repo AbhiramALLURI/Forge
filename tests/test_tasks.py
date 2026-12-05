@@ -24,6 +24,9 @@ class TaskTests(TestCase):
     def test_lifecycle_rules_cover_every_state_pair(self):
         allowed = {
             (TaskState.QUEUED, TaskState.PROVISIONING),
+            (TaskState.QUEUED, TaskState.CANCELLED),
+            (TaskState.PROVISIONING, TaskState.CANCELLED),
+            (TaskState.RUNNING, TaskState.CANCELLED),
             (TaskState.PROVISIONING, TaskState.RUNNING),
             (TaskState.PROVISIONING, TaskState.FAILED),
             (TaskState.RUNNING, TaskState.COMPLETED),

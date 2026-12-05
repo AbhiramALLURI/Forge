@@ -82,7 +82,7 @@ def run_once(
                 result = run_demo(job.payload, stop)
             target = TaskState.COMPLETED
         except ReportStopped:
-            logging.info("Stopped sandbox for task %s after losing its claim", task_id)
+            logging.info("Stopped sandbox for task %s after its claim ended", task_id)
             return True
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             logging.warning("Task %s failed: %s", task_id, error)

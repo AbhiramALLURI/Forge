@@ -83,6 +83,12 @@ class SQLiteTaskStore:
                 if name not in columns:
                     connection.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
 
+            attempt_schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_attempts'"
+            ).fetchone()
+            migrate_attempts = attempt_schema is not None and "'cancelled'" not in attempt_schema[0]
+            if migrate_attempts:
+                connection.execute("ALTER TABLE task_attempts RENAME TO task_attempts_legacy")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS task_attempts (
@@ -92,11 +98,22 @@ class SQLiteTaskStore:
                     worker_id TEXT NOT NULL,
                     started_at REAL,
                     finished_at REAL,
-                    outcome TEXT CHECK (outcome IN ('completed', 'failed', 'expired')),
+                    outcome TEXT CHECK (outcome IN ('completed', 'failed', 'expired', 'cancelled')),
                     UNIQUE (task_id, number)
                 )
                 """
             )
+            if migrate_attempts:
+                connection.execute(
+                    """
+                    INSERT INTO task_attempts (
+                        id, task_id, number, worker_id, started_at, finished_at, outcome
+                    )
+                    SELECT id, task_id, number, worker_id, started_at, finished_at, outcome
+                    FROM task_attempts_legacy
+                    """
+                )
+                connection.execute("DROP TABLE task_attempts_legacy")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS task_submissions (
@@ -310,6 +327,25 @@ class SQLiteTaskStore:
             "SELECT COUNT(*) FROM task_attempts WHERE task_id = ?", (task_id,)
         ).fetchone()[0]
 
+    def cancel(self, task_id: UUID) -> StoredTask | None:
+        """Cancel a pending or active task and return its resulting state."""
+        with self._write() as connection:
+            task = self._read(connection, task_id)
+            if task is None or task.task.state not in (
+                TaskState.QUEUED, TaskState.PROVISIONING, TaskState.RUNNING,
+            ):
+                return task
+
+            connection.execute(
+                "UPDATE tasks SET state = ?, lease_expires_at = NULL WHERE id = ?",
+                (TaskState.CANCELLED.value, str(task_id)),
+            )
+            if task.attempt_id is not None:
+                self._finish_attempt(
+                    connection, str(task.attempt_id), TaskState.CANCELLED.value, self._clock(),
+                )
+            return self._read(connection, task_id)
+
     @property
     def docker_scope(self) -> str:
         """Identify the database path without exposing it in Docker labels."""
@@ -391,7 +427,7 @@ class SQLiteTaskStore:
         if result is not None and target != TaskState.COMPLETED:
             raise ValueError("only a completed task can store a result")
         result_json = json.dumps(result, allow_nan=False) if result is not None else None
-        terminal = next_task.state in (TaskState.COMPLETED, TaskState.FAILED)
+        terminal = next_task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED)
         failure_reason = "worker_reported_failure" if target == TaskState.FAILED else None
         with self._write() as connection:
             now = self._clock()

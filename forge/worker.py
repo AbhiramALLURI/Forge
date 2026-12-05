@@ -9,7 +9,7 @@ from threading import Event, Thread
 from time import sleep
 from uuid import UUID
 
-from forge.docker_adapter import run_report
+from forge.docker_adapter import ReportStopped, run_report
 from forge.execution_spec import ExecutionSpec
 from forge.task_store import SQLiteTaskStore
 from forge.tasks import TaskState
@@ -73,11 +73,14 @@ def run_once(
         try:
             if job.payload.get("job") == "sandbox":
                 spec = ExecutionSpec.from_payload(job.payload)
-                report = run_report(spec, attempt_id, output_root)
+                report = run_report(spec, attempt_id, output_root, stop=stop)
                 result = {"report_path": str(report)}
             else:
                 result = run_demo(job.payload, stop)
             target = TaskState.COMPLETED
+        except ReportStopped:
+            logging.info("Stopped sandbox for task %s after losing its claim", task_id)
+            return True
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             logging.warning("Task %s failed: %s", task_id, error)
             result = None

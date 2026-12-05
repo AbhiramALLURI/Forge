@@ -1,0 +1,31 @@
+# Local environment configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local Forge databases and smoke-test output
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
+/forge-output/
+/forge-output.*/
+/forge-lease-smoke-*/
+/report.json
+
+# macOS
+.DS_Store

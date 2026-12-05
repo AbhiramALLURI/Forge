@@ -2,12 +2,15 @@
 
 import argparse
 import logging
+import subprocess
 from math import isfinite
 from pathlib import Path
 from threading import Event, Thread
 from time import sleep
 from uuid import UUID
 
+from forge.docker_adapter import run_report
+from forge.execution_spec import ExecutionSpec
 from forge.task_store import SQLiteTaskStore
 from forge.tasks import TaskState
 
@@ -27,7 +30,13 @@ def run_demo(payload: dict[str, object], stop: Event) -> dict[str, object]:
     return {"message": message}
 
 
-def run_once(store: SQLiteTaskStore, worker_id: str, heartbeat_seconds: float) -> bool:
+def run_once(
+    store: SQLiteTaskStore,
+    worker_id: str,
+    heartbeat_seconds: float,
+    *,
+    output_root: Path = Path("forge-output"),
+) -> bool:
     if not isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
         raise ValueError("heartbeat_seconds must be positive and finite")
 
@@ -62,9 +71,14 @@ def run_once(store: SQLiteTaskStore, worker_id: str, heartbeat_seconds: float) -
     heartbeat.start()
     try:
         try:
-            result = run_demo(job.payload, stop)
+            if job.payload.get("job") == "sandbox":
+                spec = ExecutionSpec.from_payload(job.payload)
+                report = run_report(spec, attempt_id, output_root)
+                result = {"report_path": str(report)}
+            else:
+                result = run_demo(job.payload, stop)
             target = TaskState.COMPLETED
-        except InvalidDemoJob as error:
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
             logging.warning("Task %s failed: %s", task_id, error)
             result = None
             target = TaskState.FAILED
@@ -87,6 +101,7 @@ def main() -> None:
     parser.add_argument("worker_id")
     parser.add_argument("--lease", type=float, default=30)
     parser.add_argument("--heartbeat", type=float, default=5)
+    parser.add_argument("--output-root", type=Path, default=Path("forge-output"))
     parser.add_argument("--once", action="store_true", help="Try to run one job, then exit")
     args = parser.parse_args()
     if not isfinite(args.lease) or not 0 < args.heartbeat < args.lease:
@@ -98,10 +113,10 @@ def main() -> None:
     store = SQLiteTaskStore(args.database, lease_seconds=args.lease)
     try:
         if args.once:
-            run_once(store, args.worker_id, args.heartbeat)
+            run_once(store, args.worker_id, args.heartbeat, output_root=args.output_root)
             return
         while True:
-            if not run_once(store, args.worker_id, args.heartbeat):
+            if not run_once(store, args.worker_id, args.heartbeat, output_root=args.output_root):
                 sleep(0.5)
     except KeyboardInterrupt:
         return

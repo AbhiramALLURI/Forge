@@ -1,16 +1,21 @@
 """HTTP entry point for the local Forge task runtime."""
 
+from asyncio import sleep
+from collections.abc import AsyncIterator
 from dataclasses import asdict
 from os import environ
 from pathlib import Path
+from time import monotonic
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from forge.execution_spec import ExecutionSpec
-from forge.task_store import IdempotencyConflict, SQLiteTaskStore, StoredTask
+from forge.task_store import IdempotencyConflict, SQLiteTaskStore, StoredTask, TaskEvent
 from forge.tasks import TaskState
 from forge.worker import validate_echo
 
@@ -53,6 +58,20 @@ class AttemptStatus(BaseModel):
     started_at: float | None
     finished_at: float | None
     outcome: str | None
+
+
+class EventStatus(BaseModel):
+    id: int
+    task_id: UUID
+    type: str
+    state: TaskState
+    attempt_id: UUID | None
+    timestamp: float
+
+
+EventCursor = Annotated[int, Query(ge=0, le=2**63 - 1)]
+TERMINAL_STATES = {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED}
+EVENT_BATCH_SIZE = 100
 
 
 def create_app(database: Path | None = None, tenant_id: str | None = None) -> FastAPI:
@@ -102,6 +121,62 @@ def create_app(database: Path | None = None, tenant_id: str | None = None) -> Fa
     def list_attempts(task_id: UUID) -> list[AttemptStatus]:
         require_owned_task(task_id)
         return [AttemptStatus(**asdict(attempt)) for attempt in store.list_attempts(task_id)]
+
+    @app.get("/v1/tasks/{task_id}/events")
+    def list_events(
+        task_id: UUID, after_id: EventCursor = 0,
+        limit: Annotated[int, Query(ge=1, le=100)] = EVENT_BATCH_SIZE,
+    ) -> list[EventStatus]:
+        require_owned_task(task_id)
+        return [EventStatus(**asdict(event)) for event in store.list_events(
+            task_id, after_id=after_id, limit=limit
+        )]
+
+    @app.get(
+        "/v1/tasks/{task_id}/events/stream",
+        response_class=StreamingResponse,
+        responses={200: {"content": {"text/event-stream": {}}}, 204: {"description": "Stream drained"}},
+    )
+    def stream_events(
+        task_id: UUID, request: Request, after_id: EventCursor = 0,
+        last_event_id: Annotated[int | None, Header(ge=0, le=2**63 - 1)] = None,
+    ) -> Response:
+        require_owned_task(task_id)
+        cursor = last_event_id if last_event_id is not None else after_id
+
+        def read_batch(current_id: int) -> tuple[bool, list[TaskEvent]]:
+            # Read state first so a terminal decision cannot skip a newly committed event.
+            task = store.get(task_id)
+            finished = task is None or task.task.state in TERMINAL_STATES
+            return finished, store.list_events(task_id, after_id=current_id)
+
+        finished, events = read_batch(cursor)
+        if finished and not events:
+            return Response(status_code=204)
+
+        async def generate() -> AsyncIterator[str]:
+            current_id = cursor
+            last_frame = monotonic()
+            batch, terminal = events, finished
+            while not await request.is_disconnected():
+                for event in batch:
+                    current_id = event.id
+                    data = EventStatus(**asdict(event)).model_dump_json()
+                    yield f"id: {event.id}\nevent: {event.type}\ndata: {data}\n\n"
+                    last_frame = monotonic()
+                if terminal and len(batch) < EVENT_BATCH_SIZE:
+                    return
+                if len(batch) < EVENT_BATCH_SIZE:
+                    if monotonic() - last_frame >= 15:
+                        yield ": keep-alive\n\n"
+                        last_frame = monotonic()
+                    await sleep(0.5)
+                terminal, batch = await run_in_threadpool(read_batch, current_id)
+
+        return StreamingResponse(
+            generate(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/tasks/{task_id}/cancel")
     def cancel_task(task_id: UUID) -> TaskStatus:

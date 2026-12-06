@@ -139,3 +139,33 @@ The worker needs Docker and the report image for this workload.
 | `POST /v1/tasks/{task_id}/cancel` | Records cancellation and returns the current state. Repeated cancellation succeeds. Completed and failed tasks return HTTP 409. A running worker observes cancellation on its next heartbeat. |
 
 Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
+
+## Follow task events
+
+Restart the API, worker, and recovery process on the updated code to record
+lifecycle events. Existing databases gain the events table on startup.
+Event history begins with changes recorded by the updated runtime.
+
+Submit an echo job with a delay and copy its task ID. Stream its lifecycle
+with curl (the `-N` flag displays frames as they arrive):
+
+```sh
+TASK_ID='<task UUID>'
+EVENTS="http://127.0.0.1:8000/v1/tasks/$TASK_ID/events"
+curl -N "$EVENTS/stream"
+```
+
+The stream replays saved events, then follows new events until the task
+finishes. Events carry a database-wide ID, the task and attempt IDs, the
+lifecycle state, and a Unix timestamp in seconds. IDs can have gaps within
+a task. Use the last processed ID to reconnect:
+
+```sh
+LAST_ID='<last event ID>'
+curl -N -H "Last-Event-ID: $LAST_ID" "$EVENTS/stream"
+curl "$EVENTS?after_id=$LAST_ID&limit=100"
+```
+
+The stream also accepts `after_id` as an initial cursor. The header takes
+precedence when both are supplied. A finished task with no later events
+returns HTTP 204 from the stream endpoint.

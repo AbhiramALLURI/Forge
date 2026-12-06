@@ -41,6 +41,16 @@ class TaskAttempt:
     outcome: str | None
 
 
+@dataclass(frozen=True)
+class TaskEvent:
+    id: int
+    task_id: UUID
+    type: str
+    state: TaskState
+    attempt_id: UUID | None
+    timestamp: float
+
+
 class IdempotencyConflict(ValueError):
     """The tenant already used this key for a different submission."""
 
@@ -133,6 +143,21 @@ class SQLiteTaskStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL REFERENCES tasks(id),
+                    type TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    attempt_id TEXT,
+                    timestamp REAL NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS task_events_cursor ON task_events (task_id, id)"
+            )
             if "max_attempts" not in columns and "attempt_id" in columns:
                 connection.execute(
                     """
@@ -214,14 +239,44 @@ class SQLiteTaskStore:
         if type(max_attempts) is not int or max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer")
 
-    @staticmethod
-    def _insert_task(connection: sqlite3.Connection, max_attempts: int) -> Task:
+    def _insert_task(self, connection: sqlite3.Connection, max_attempts: int) -> Task:
         task = Task()
         connection.execute(
             "INSERT INTO tasks (id, state, max_attempts) VALUES (?, ?, ?)",
             (str(task.id), task.state.value, max_attempts),
         )
+        self._record_event(connection, str(task.id), "submitted", task.state, None, self._clock())
         return task
+
+    @staticmethod
+    def _record_event(
+        connection: sqlite3.Connection, task_id: str, event_type: str,
+        state: TaskState, attempt_id: str | None, timestamp: float,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO task_events (task_id, type, state, attempt_id, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (task_id, event_type, state.value, attempt_id, timestamp),
+        )
+
+    def list_events(
+        self, task_id: UUID, *, after_id: int = 0, limit: int = 100
+    ) -> list[TaskEvent]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT id, type, state, attempt_id, timestamp
+                FROM task_events WHERE task_id = ? AND id > ? ORDER BY id LIMIT ?
+                """,
+                (str(task_id), after_id, limit),
+            ).fetchall()
+        return [
+            TaskEvent(event_id, task_id, kind, TaskState(state),
+                      UUID(attempt_id) if attempt_id else None, timestamp)
+            for event_id, kind, state, attempt_id, timestamp in rows
+        ]
 
     def belongs_to_tenant(self, task_id: UUID, tenant_id: str) -> bool:
         with closing(self._connect()) as connection:
@@ -327,6 +382,7 @@ class SQLiteTaskStore:
             """,
             (attempt_id, str(task_id), attempt_count + 1, worker_id, now),
         )
+        self._record_event(connection, str(task_id), "claimed", claimed.state, attempt_id, now)
         return self._read(connection, task_id)
 
     def _attempt_count(self, connection: sqlite3.Connection, task_id: str) -> int:
@@ -347,10 +403,13 @@ class SQLiteTaskStore:
                 "UPDATE tasks SET state = ?, lease_expires_at = NULL WHERE id = ?",
                 (TaskState.CANCELLED.value, str(task_id)),
             )
-            if task.attempt_id is not None:
-                self._finish_attempt(
-                    connection, str(task.attempt_id), TaskState.CANCELLED.value, self._clock(),
-                )
+            now = self._clock()
+            attempt_id = str(task.attempt_id) if task.attempt_id is not None else None
+            if attempt_id is not None:
+                self._finish_attempt(connection, attempt_id, TaskState.CANCELLED.value, now)
+            self._record_event(
+                connection, str(task_id), "cancelled", TaskState.CANCELLED, attempt_id, now
+            )
             return self._read(connection, task_id)
 
     @property
@@ -375,13 +434,16 @@ class SQLiteTaskStore:
             now = self._clock()
             rows = connection.execute(
                 """
-                SELECT id, attempt_id, max_attempts FROM tasks
+                SELECT id, attempt_id, max_attempts, state FROM tasks
                 WHERE state IN (?, ?) AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
                 """,
                 (TaskState.PROVISIONING.value, TaskState.RUNNING.value, now),
             ).fetchall()
-            for task_id, attempt_id, max_attempts in rows:
+            for task_id, attempt_id, max_attempts, previous_state in rows:
                 self._finish_attempt(connection, attempt_id, "expired", now)
+                self._record_event(
+                    connection, task_id, "lease_expired", TaskState(previous_state), attempt_id, now
+                )
                 exhausted = self._attempt_count(connection, task_id) >= max_attempts
                 state = TaskState.FAILED if exhausted else TaskState.QUEUED
                 reason = "retry_limit_exhausted" if exhausted else None
@@ -392,6 +454,9 @@ class SQLiteTaskStore:
                     WHERE id = ?
                     """,
                     (state.value, reason, task_id),
+                )
+                self._record_event(
+                    connection, task_id, "failed" if exhausted else "requeued", state, attempt_id, now
                 )
             return len(rows)
 
@@ -455,4 +520,5 @@ class SQLiteTaskStore:
                 return None
             if terminal:
                 self._finish_attempt(connection, str(attempt_id), target.value, now)
+            self._record_event(connection, str(task_id), target.value, target, str(attempt_id), now)
             return self._read(connection, task_id)

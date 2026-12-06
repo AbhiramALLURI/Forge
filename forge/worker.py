@@ -19,13 +19,18 @@ class InvalidDemoJob(ValueError):
     """The payload does not describe a supported demo job."""
 
 
-def run_demo(payload: dict[str, object], stop: Event) -> dict[str, object]:
+def validate_echo(payload: dict[str, object]) -> tuple[str, float]:
     message = payload.get("message")
     delay = payload.get("delay_seconds", 0)
     if payload.get("job") != "echo" or not isinstance(message, str):
         raise InvalidDemoJob("expected an echo job with a string message")
     if type(delay) not in (int, float) or not 0 <= delay <= 60:
         raise InvalidDemoJob("delay_seconds must be between 0 and 60")
+    return message, delay
+
+
+def run_demo(payload: dict[str, object], stop: Event) -> dict[str, object]:
+    message, delay = validate_echo(payload)
     stop.wait(delay)
     return {"message": message}
 

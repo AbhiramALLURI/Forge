@@ -223,6 +223,13 @@ class SQLiteTaskStore:
         )
         return task
 
+    def belongs_to_tenant(self, task_id: UUID, tenant_id: str) -> bool:
+        with closing(self._connect()) as connection:
+            return connection.execute(
+                "SELECT 1 FROM task_submissions WHERE task_id = ? AND tenant_id = ?",
+                (str(task_id), tenant_id),
+            ).fetchone() is not None
+
     def get(self, task_id: UUID) -> StoredTask | None:
         with closing(self._connect()) as connection:
             return self._read(connection, task_id)

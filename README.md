@@ -97,3 +97,45 @@ python3 -m forge.recovery ./forge.sqlite3 --interval 5
 The process checks immediately and then every five seconds by default. It requeues tasks whose lease expired, up to the task's attempt limit. Set the limit with `store.create(max_attempts=3)`. Three total attempts is the default. Use `store.list_attempts(task.id)` to see the ordered history, or `store.recover_expired()` for a single sweep. Stop the process with Ctrl+C.
 
 See the [build log](docs/build-log.md) for the implementation history and the [engineering notes](docs/engineering-notes.md) for the runtime design.
+
+## Run the local task API
+
+From the repository root, install the dependencies and start the API on loopback:
+
+```sh
+python3 -m pip install -r requirements.txt
+python3 -m uvicorn forge.api:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+The API defaults to `./forge.sqlite3` and the `local` tenant. Set
+`FORGE_DATABASE` and `FORGE_TENANT` to override these values. The API is
+intended for trusted local clients. Run the worker and recovery process in
+separate terminals against the same database:
+
+```sh
+python3 -m forge.worker ./forge.sqlite3 worker-a
+python3 -m forge.recovery ./forge.sqlite3
+```
+
+Submit an echo task. The response contains a `task_id` and a `Location` header.
+Use a new idempotency key for each new task.
+
+```sh
+curl -i http://127.0.0.1:8000/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: echo-demo-1' \
+  -d '{"payload":{"job":"echo","message":"hello Forge","delay_seconds":10}}'
+```
+
+To queue a Docker report job, use
+`{"payload":{"job":"sandbox","workload":"report","arguments":[]}}`.
+The worker needs Docker and the report image for this workload.
+
+| Method and path | Behavior |
+|---|---|
+| `POST /v1/tasks` | Queues a job and returns HTTP 202. An identical replay returns the same task ID. A changed request with the same key returns HTTP 409. |
+| `GET /v1/tasks/{task_id}` | Returns the current state and any saved result or failure reason. |
+| `GET /v1/tasks/{task_id}/attempts` | Returns attempt history in order. |
+| `POST /v1/tasks/{task_id}/cancel` | Records cancellation and returns the current state. Repeated cancellation succeeds. Completed and failed tasks return HTTP 409. A running worker observes cancellation on its next heartbeat. |
+
+Interactive API documentation is available at `http://127.0.0.1:8000/docs`.

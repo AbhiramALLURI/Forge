@@ -1,6 +1,18 @@
-"""Validated payload for the first sandbox workload."""
+"""Validate sandbox requests against the built-in workload registry."""
 
 from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Workload:
+    image: str
+    artifact: str | None = None
+
+
+WORKLOADS = {
+    "report": Workload("forge-report:dev", "report.json"),
+    "python-tests": Workload("forge-python-tests:dev"),
+}
 
 
 @dataclass(frozen=True)
@@ -19,14 +31,17 @@ class ExecutionSpec:
             raise ValueError(f"unknown sandbox fields: {', '.join(sorted(unknown_fields))}")
 
         workload = payload.get("workload")
-        if workload != "report":
-            raise ValueError("the supported sandbox workload is report")
+        if not isinstance(workload, str) or workload not in WORKLOADS:
+            raise ValueError("supported sandbox workloads: report, python-tests")
 
         arguments = payload.get("arguments", [])
         if not isinstance(arguments, list) or any(
             not isinstance(argument, str) or "\x00" in argument for argument in arguments
         ):
             raise ValueError("sandbox arguments must be an array of strings without NUL bytes")
+
+        if workload == "python-tests" and arguments not in ([], ["pass"], ["fail"]):
+            raise ValueError("python-tests accepts one optional argument: pass or fail")
 
         timeout = payload.get("timeout_seconds", 30)
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:

@@ -169,3 +169,29 @@ curl "$EVENTS?after_id=$LAST_ID&limit=100"
 The stream also accepts `after_id` as an initial cursor. The header takes
 precedence when both are supplied. A finished task with no later events
 returns HTTP 204 from the stream endpoint.
+
+## Run the sample Python test workload
+
+Build the image locally, then run the API and worker from this branch
+against the same database.
+
+```sh
+docker build -t forge-python-tests:dev workloads/python-tests
+python3 -m forge.worker ./forge.sqlite3 worker-a
+```
+
+Submit a passing job. Change the argument to `fail` and use a fresh
+idempotency key to add a deliberate assertion failure.
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: python-tests-$(date +%s)" \
+  -d '{"payload":{"job":"sandbox","workload":"python-tests","arguments":["pass"]}}'
+```
+
+The task status includes `result.exit_code` and `result.log_path` for
+a normal container exit, including a failing test. The log is on the
+worker's filesystem. The report workload also returns `result.report_path`
+when it produces a report. Each attempt gets its own log and output
+directory. The sample workload uses the tests baked into its image.

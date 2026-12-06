@@ -496,8 +496,8 @@ class SQLiteTaskStore:
             raise ValueError("worker_id must not be blank")
 
         next_task = Task(id=task_id, state=expected_state).transition_to(target)
-        if result is not None and target != TaskState.COMPLETED:
-            raise ValueError("only a completed task can store a result")
+        if result is not None and target not in (TaskState.COMPLETED, TaskState.FAILED):
+            raise ValueError("only a completed or failed task can store a result")
         result_json = json.dumps(result, allow_nan=False) if result is not None else None
         terminal = next_task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED)
         failure_reason = "worker_reported_failure" if target == TaskState.FAILED else None
